@@ -1,0 +1,9 @@
+Report ID: MNT-0001
+Type: maintenance
+Scope: Device A
+Status: planned
+Filed: 2026-12-01 10:00 UTC
+
+Planned maintenance on device A between 2026-12-02 05:52 UTC and 2026-12-02 06:05 UTC.
+
+The work requires the device to be switched off. Device A will be switched off at 2026-12-02 05:56 UTC and switched back on at 2026-12-02 05:59 UTC.

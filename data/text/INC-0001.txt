@@ -1,0 +1,9 @@
+Report ID: INC-0001
+Type: incident
+Scope: Device B
+Status: open
+Filed: 2026-12-01 20:35 UTC
+
+Incident opened on 2026-12-01 20:35 UTC for a fault on device B, which was first observed at 2026-12-01 19:40 UTC. No work was in progress on the device at the time.
+
+The cause of the fault has not been identified and the fault has not been repaired. Device B stays in operation in the meantime.

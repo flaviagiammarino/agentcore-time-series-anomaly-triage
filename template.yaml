@@ -1,0 +1,486 @@
+AWSTemplateFormatVersion: "2010-09-09"
+
+Description: >-
+  Supporting infrastructure of the time series anomaly triage agent: Bedrock knowledge base
+  with the reports, Timestream for InfluxDB cluster with the time series, SageMaker endpoint
+  with the time series anomaly detection model, DynamoDB tables with the anomaly thresholds 
+  and with the decisions of the agent, SNS topic for the notifications, and ECR repository 
+  and IAM role of the AgentCore Runtime.
+
+Parameters:
+
+  ProjectName:
+    Type: String
+    Default: time-series-anomaly-triage
+    AllowedPattern: "^[a-z][a-z0-9-]{2,31}$"
+    Description: Prefix of the resource names, of at most 32 characters.
+
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: VPC of the Timestream for InfluxDB cluster.
+
+  SubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: Subnets of the Timestream for InfluxDB cluster, one for each availability zone.
+
+  ModelImageUri:
+    Type: String
+    Description: ECR image URI of the container of the time series anomaly detection model.
+
+  ModelDataUrl:
+    Type: String
+    AllowedPattern: "^s3://.+/.+$"
+    Description: S3 URI of the artifacts of the time series anomaly detection model (model.tar.gz).
+
+  ModelInstanceType:
+    Type: String
+    Default: ml.g4dn.2xlarge
+    Description: Instance type of the SageMaker endpoint.
+
+  EmbeddingDimension:
+    Type: Number
+    Default: 256
+    AllowedValues: [256, 512, 1024]
+    Description: Dimension of the Titan Text Embeddings V2 vectors.
+
+  NotificationEmail:
+    Type: String
+    Default: ""
+    AllowedPattern: "^$|^[^@\\s<>]+@[^@\\s<>]+\\.[^@\\s<>]+$"
+    Description: Email address subscribed to the SNS topic (optional).
+
+Conditions:
+
+  HasNotificationEmail: !Not [!Equals [!Ref NotificationEmail, ""]]
+
+Resources:
+
+  # ----------------------------------------------------------------------------------
+  # Bedrock knowledge base
+  # ----------------------------------------------------------------------------------
+
+  # S3 bucket where the reports and their metadata are stored, which is created in the account
+  # regional namespace such that its name cannot be taken by another account (the suffix with
+  # the account ID and the region is required, and the full name cannot exceed 63 characters)
+  ReportsBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketNamespace: account-regional
+      BucketName: !Sub "${ProjectName}-${AWS::AccountId}-${AWS::Region}-an"
+
+  # S3 vectors bucket where the embeddings are stored
+  VectorBucket:
+    Type: AWS::S3Vectors::VectorBucket
+    Properties:
+      VectorBucketName: !Sub "${ProjectName}-vectors"
+
+  # S3 vectors index
+  VectorIndex:
+    Type: AWS::S3Vectors::Index
+    Properties:
+      VectorBucketArn: !GetAtt VectorBucket.VectorBucketArn
+      IndexName: !Sub "${ProjectName}-index"
+      DataType: float32
+      Dimension: !Ref EmbeddingDimension
+      DistanceMetric: cosine
+
+  # Service role of the knowledge base
+  KnowledgeBaseRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: bedrock.amazonaws.com
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+              ArnLike:
+                aws:SourceArn: !Sub "arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:knowledge-base/*"
+      Policies:
+        - PolicyName: knowledge-base
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              # Generate the embeddings
+              - Effect: Allow
+                Action: bedrock:InvokeModel
+                Resource: !Sub "arn:${AWS::Partition}:bedrock:${AWS::Region}::foundation-model/amazon.titan-embed-text-v2:0"
+              # Read the reports and their metadata
+              - Effect: Allow
+                Action: s3:ListBucket
+                Resource: !GetAtt ReportsBucket.Arn
+              - Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub "${ReportsBucket.Arn}/*"
+              # Read and write the embeddings
+              - Effect: Allow
+                Action:
+                  - s3vectors:GetIndex
+                  - s3vectors:PutVectors
+                  - s3vectors:GetVectors
+                  - s3vectors:QueryVectors
+                  - s3vectors:DeleteVectors
+                Resource: !GetAtt VectorIndex.IndexArn
+
+  # Knowledge base
+  KnowledgeBase:
+    Type: AWS::Bedrock::KnowledgeBase
+    Properties:
+      Name: !Sub "${ProjectName}-kb"
+      RoleArn: !GetAtt KnowledgeBaseRole.Arn
+      KnowledgeBaseConfiguration:
+        Type: VECTOR
+        VectorKnowledgeBaseConfiguration:
+          EmbeddingModelArn: !Sub "arn:${AWS::Partition}:bedrock:${AWS::Region}::foundation-model/amazon.titan-embed-text-v2:0"
+          EmbeddingModelConfiguration:
+            BedrockEmbeddingModelConfiguration:
+              Dimensions: !Ref EmbeddingDimension
+              EmbeddingDataType: FLOAT32
+      StorageConfiguration:
+        Type: S3_VECTORS
+        S3VectorsConfiguration:
+          VectorBucketArn: !GetAtt VectorBucket.VectorBucketArn
+          IndexArn: !GetAtt VectorIndex.IndexArn
+
+  # Knowledge base data source, with no chunking as the reports are short
+  DataSource:
+    Type: AWS::Bedrock::DataSource
+    Properties:
+      KnowledgeBaseId: !GetAtt KnowledgeBase.KnowledgeBaseId
+      Name: !Sub "${ProjectName}-data-source"
+      DataSourceConfiguration:
+        Type: S3
+        S3Configuration:
+          BucketArn: !GetAtt ReportsBucket.Arn
+      VectorIngestionConfiguration:
+        ChunkingConfiguration:
+          ChunkingStrategy: NONE
+
+  # ----------------------------------------------------------------------------------
+  # Timestream for InfluxDB cluster
+  # ----------------------------------------------------------------------------------
+
+  # Security group of the cluster, which allows inbound traffic on the InfluxDB port from any address
+  InfluxDBSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub "${ProjectName}-sg"
+      GroupDescription: Inbound access to InfluxDB
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 8181
+          ToPort: 8181
+          CidrIp: 0.0.0.0/0
+
+  # Cluster (InfluxDB 3 Core, single node)
+  InfluxDBCluster:
+    Type: AWS::Timestream::InfluxDBCluster
+    Properties:
+      Name: !Ref ProjectName
+      DbInstanceType: db.influx.medium
+      DbParameterGroupIdentifier: InfluxDBV3Core
+      Port: 8181
+      VpcSubnetIds: !Ref SubnetIds
+      VpcSecurityGroupIds:
+        - !GetAtt InfluxDBSecurityGroup.GroupId
+      PubliclyAccessible: true
+
+  # ----------------------------------------------------------------------------------
+  # SageMaker endpoint
+  # ----------------------------------------------------------------------------------
+
+  # Execution role of the model
+  SageMakerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: sagemaker.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: sagemaker-endpoint
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              # Pull the container image
+              - Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: "*"
+              - Effect: Allow
+                Action:
+                  - ecr:BatchCheckLayerAvailability
+                  - ecr:BatchGetImage
+                  - ecr:GetDownloadUrlForLayer
+                Resource: !Sub "arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/*"
+              # Download the model artifacts (the bucket is the third element of "s3://bucket/key")
+              - Effect: Allow
+                Action: s3:ListBucket
+                Resource: !Sub
+                  - "arn:${AWS::Partition}:s3:::${Bucket}"
+                  - Bucket: !Select [2, !Split ["/", !Ref ModelDataUrl]]
+              - Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub
+                  - "arn:${AWS::Partition}:s3:::${Bucket}/*"
+                  - Bucket: !Select [2, !Split ["/", !Ref ModelDataUrl]]
+              # Write the logs and the metrics
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:DescribeLogStreams
+                  - logs:PutLogEvents
+                Resource: !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/sagemaker/*"
+              - Effect: Allow
+                Action: cloudwatch:PutMetricData
+                Resource: "*"
+
+  # Model
+  Model:
+    Type: AWS::SageMaker::Model
+    Properties:
+      ExecutionRoleArn: !GetAtt SageMakerRole.Arn
+      PrimaryContainer:
+        Image: !Ref ModelImageUri
+        ModelDataUrl: !Ref ModelDataUrl
+
+  # Endpoint configuration
+  EndpointConfig:
+    Type: AWS::SageMaker::EndpointConfig
+    Properties:
+      ProductionVariants:
+        - VariantName: AllTraffic
+          ModelName: !GetAtt Model.ModelName
+          InstanceType: !Ref ModelInstanceType
+          InitialInstanceCount: 1
+          InitialVariantWeight: 1
+
+  # Endpoint
+  Endpoint:
+    Type: AWS::SageMaker::Endpoint
+    Properties:
+      EndpointName: !Sub "${ProjectName}-endpoint"
+      EndpointConfigName: !GetAtt EndpointConfig.EndpointConfigName
+
+  # ----------------------------------------------------------------------------------
+  # DynamoDB tables
+  # ----------------------------------------------------------------------------------
+
+  # Table where the anomaly thresholds are saved, with the device ID as partition key
+  ThresholdsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "${ProjectName}-thresholds"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: id
+          KeyType: HASH
+
+  # Table where the decisions of the agent are saved, with the device ID as partition key and with
+  # the detection time followed by the start time of the anomaly as sort key
+  DecisionsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "${ProjectName}-decisions"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: device_id
+          AttributeType: S
+        - AttributeName: decision_id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: device_id
+          KeyType: HASH
+        - AttributeName: decision_id
+          KeyType: RANGE
+
+  # ----------------------------------------------------------------------------------
+  # SNS topic
+  # ----------------------------------------------------------------------------------
+
+  # Topic where the agent publishes the notifications
+  NotificationsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub "${ProjectName}-notifications"
+
+  # Email subscription, which needs to be confirmed from the email that SNS sends to the address
+  NotificationsSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasNotificationEmail
+    Properties:
+      TopicArn: !Ref NotificationsTopic
+      Protocol: email
+      Endpoint: !Ref NotificationEmail
+
+  # ----------------------------------------------------------------------------------
+  # AgentCore Runtime prerequisites
+  # ----------------------------------------------------------------------------------
+
+  # ECR repository of the agent container image
+  AgentRepository:
+    Type: AWS::ECR::Repository
+    Properties:
+      RepositoryName: !Sub "${ProjectName}-agent"
+      EmptyOnDelete: true
+
+  # Execution role of the AgentCore Runtime
+  AgentRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: bedrock-agentcore.amazonaws.com
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+              ArnLike:
+                aws:SourceArn: !Sub "arn:${AWS::Partition}:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:*"
+      Policies:
+        # Permissions used by the agent
+        - PolicyName: agent
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              # Invoke the language model, directly or through an inference profile
+              - Effect: Allow
+                Action:
+                  - bedrock:InvokeModel
+                  - bedrock:InvokeModelWithResponseStream
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:bedrock:*::foundation-model/*"
+                  - !Sub "arn:${AWS::Partition}:bedrock:*:${AWS::AccountId}:inference-profile/*"
+              # Search the knowledge base
+              - Effect: Allow
+                Action: bedrock:Retrieve
+                Resource: !GetAtt KnowledgeBase.KnowledgeBaseArn
+              # Read the InfluxDB token, which is used for querying the time series
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !GetAtt InfluxDBCluster.InfluxAuthParametersSecretArn
+              # Notify the engineers
+              - Effect: Allow
+                Action: sns:Publish
+                Resource: !Ref NotificationsTopic
+              # Read and save the decisions
+              - Effect: Allow
+                Action:
+                  - dynamodb:Query
+                  - dynamodb:PutItem
+                Resource: !GetAtt DecisionsTable.Arn
+        # Permissions required by AgentCore Runtime
+        - PolicyName: agentcore-runtime
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              # Pull the container image
+              - Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: "*"
+              - Effect: Allow
+                Action:
+                  - ecr:BatchGetImage
+                  - ecr:GetDownloadUrlForLayer
+                Resource: !GetAtt AgentRepository.Arn
+              # Write the logs
+              - Effect: Allow
+                Action: logs:DescribeLogGroups
+                Resource: !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:*"
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:DescribeLogStreams
+                Resource: !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/bedrock-agentcore/runtimes/*"
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/bedrock-agentcore/runtimes/*:log-stream:*"
+              # Allow X-Ray to deliver the spans of the traces to the log group of the agent
+              - Effect: Allow
+                Action: logs:PutResourcePolicy
+                Resource: !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/bedrock-agentcore/runtimes/*"
+              # Write the traces and the metrics
+              - Effect: Allow
+                Action:
+                  - xray:PutTraceSegments
+                  - xray:PutTelemetryRecords
+                  - xray:GetSamplingRules
+                  - xray:GetSamplingTargets
+                Resource: "*"
+              - Effect: Allow
+                Action: cloudwatch:PutMetricData
+                Resource: "*"
+                Condition:
+                  StringEquals:
+                    cloudwatch:namespace: bedrock-agentcore
+              # Get the workload access tokens
+              - Effect: Allow
+                Action:
+                  - bedrock-agentcore:GetWorkloadAccessToken
+                  - bedrock-agentcore:GetWorkloadAccessTokenForJWT
+                  - bedrock-agentcore:GetWorkloadAccessTokenForUserId
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:workload-identity-directory/default"
+                  - !Sub "arn:${AWS::Partition}:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:workload-identity-directory/default/workload-identity/*"
+
+Outputs:
+
+  ReportsBucketName:
+    Description: S3 bucket where the reports and their metadata are uploaded.
+    Value: !Ref ReportsBucket
+
+  KnowledgeBaseId:
+    Description: ID of the Bedrock knowledge base.
+    Value: !GetAtt KnowledgeBase.KnowledgeBaseId
+
+  DataSourceId:
+    Description: ID of the Bedrock knowledge base data source.
+    Value: !GetAtt DataSource.DataSourceId
+
+  InfluxDBEndpoint:
+    Description: Endpoint of the Timestream for InfluxDB cluster.
+    Value: !GetAtt InfluxDBCluster.Endpoint
+
+  InfluxDBSecretArn:
+    Description: ARN of the Secrets Manager secret with the InfluxDB token.
+    Value: !GetAtt InfluxDBCluster.InfluxAuthParametersSecretArn
+
+  EndpointName:
+    Description: Name of the SageMaker endpoint.
+    Value: !GetAtt Endpoint.EndpointName
+
+  ThresholdsTableName:
+    Description: Name of the DynamoDB table with the anomaly thresholds.
+    Value: !Ref ThresholdsTable
+
+  DecisionsTableName:
+    Description: Name of the DynamoDB table with the decisions of the agent.
+    Value: !Ref DecisionsTable
+
+  NotificationsTopicArn:
+    Description: ARN of the SNS topic.
+    Value: !Ref NotificationsTopic
+
+  AgentRepositoryUri:
+    Description: URI of the ECR repository of the agent container image.
+    Value: !GetAtt AgentRepository.RepositoryUri
+
+  AgentRoleArn:
+    Description: ARN of the execution role of the AgentCore Runtime.
+    Value: !GetAtt AgentRole.Arn

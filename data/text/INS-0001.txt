@@ -1,0 +1,9 @@
+Report ID: INS-0001
+Type: inspection
+Scope: Device C
+Status: planned
+Filed: 2026-12-02 18:00 UTC
+
+Planned inspection of device C between 2026-12-03 06:29 UTC and 2026-12-03 07:16 UTC.
+
+The inspection is visual only. Device C stays in operation throughout the inspection and no settings are changed.

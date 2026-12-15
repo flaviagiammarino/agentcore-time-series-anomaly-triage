@@ -1,0 +1,7 @@
+Report ID: NOT-0001
+Type: notice
+Scope: Site
+Status: planned
+Filed: 2026-12-02 16:00 UTC
+
+Devices C and D will be switched off at 2026-12-03 15:32 UTC and switched back on at 2026-12-03 15:35 UTC because of work on the site. The other devices are not affected.
