@@ -7,7 +7,7 @@ It then classifies the anomaly as explained (a report describes work or an event
 
 The agent is built with Strands Agents, runs in a custom container on AgentCore Runtime, and is instrumented with OpenTelemetry, such that its traces are stored in Amazon CloudWatch. The time series anomaly detection model used for flagging the anomalies is deployed to an Amazon SageMaker real-time endpoint as described in [this repository](https://github.com/flaviagiammarino/sagemaker-moment-anomaly-detection).
 
-![Architecture diagram](https://flavia-giammarino-blog.s3.eu-west-2.amazonaws.com/agentcore-time-series-anomaly-triage/agentcore-time-series-anomaly-triage-architecture.png)
+![Architecture diagram](https://flaviagiammarino.s3.eu-west-1.amazonaws.com/agentcore-time-series-anomaly-triage/aws-architecture.png)
 
 ## Deployment
 
